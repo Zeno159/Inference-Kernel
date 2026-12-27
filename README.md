@@ -52,7 +52,6 @@ Tests compare every GEMM kernel against a double precision reference, including 
 - pack buffers are allocated on every call
 
 ## next (v2)
-- [ ] run benchmarks on own hardware and real Arm hardware
 - [ ] perf / cachegrind tables, tune block sizes
 - [ ] OpenMP multithreading, check scaling and false sharing
 - [ ] int8 path (SDOT on Arm, AVX2 / VNNI on x86) with accuracy check
