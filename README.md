@@ -1,62 +1,130 @@
+<div align="center">
+
 # inference-kernels
 
-fp32 matrix multiply (GEMM) and matrix-vector (GEMV) kernels in C++, going from a naive loop to SIMD.
-AVX2 + FMA on x86-64, NEON on Arm64. Single thread for now.
+**From a triple loop to SIMD, one optimisation at a time.**
 
-## kernels
-- `naive` : textbook i-j-k loop
-- `ikj` : loops reordered so memory is read in order
-- `blocked` : tiling
-- `packed` : tiles copied into contiguous buffers, 4x4 scalar micro kernel
-- `avx2` / `neon` : 6x16 and 8x12 micro kernels
+From-scratch fp32 matrix multiplication (GEMM) and matrix-vector (GEMV) kernels in C++17 for x86-64 and Arm64.
 
-## results
-Measured on a shared 1 vCPU cloud VM (Intel Xeon @ 2.60GHz), GCC 13.3, -O3, one thread.
-Full details in `results/sandbox/`. Block sizes are not tuned.
+[![CI](https://github.com/Zeno159/Inference-Kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/Zeno159/Inference-Kernel/actions/workflows/ci.yml) ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white) ![SIMD](https://img.shields.io/badge/SIMD-AVX2%20%7C%20NEON-334155) ![Status](https://img.shields.io/badge/Status-v1-blue)
 
-GEMM, 512x512
+[Results](#results) · [Design](#design) · [Build](#build-and-test) · [Roadmap](#roadmap)
 
-| kernel | GFLOP/s | vs naive | vs naive, auto-vectorisation off |
-|---|---|---|---|
-| naive | 1.65 | 1x | 1x |
-| ikj | 12.4 | 7.5x | 2.0x |
-| blocked | 13.7 | 8.3x | 2.0x |
-| packed | 20.2 | 12x | not run |
-| avx2 | 52.0 | 31x | not run |
-| OpenBLAS | 112.8 | 68x | - |
+</div>
 
-![gflops by size](results/sandbox/gemm_O3.png)
+## Overview
 
-GEMV (GFLOP/s)
+Matrix multiplication dominates the compute cost of neural network inference. This project shows where CPU performance for it comes from, by building the same operation in successive stages (memory access order, tiling, packing and vector instructions) and measuring each one against OpenBLAS.
 
-| n | scalar | avx2 |
-|---|---|---|
-| 1024 | 1.70 | 15.5 |
-| 4096 | 1.53 | 4.40 |
+## Results
 
-## build and test
-    cmake -S . -B build
-    cmake --build build -j
-    ctest --test-dir build
+GEMM at 512×512, one thread, GCC 13.3, `-O3`:
 
-Tests compare every GEMM kernel against a double precision reference, including odd sizes.
+| Kernel | GFLOP/s | vs naive | vs naive, auto-vectorisation off |
+| :--- | ---: | ---: | ---: |
+| `naive` | 1.65 | 1× | 1× |
+| `ikj` | 12.4 | 7.5× | 2.0× |
+| `blocked` | 13.7 | 8.3× | 2.0× |
+| `packed` | 20.2 | 12× | not run |
+| `avx2` | **52.0** | **31×** | not run |
+| OpenBLAS (reference) | 112.8 | 68× | n/a |
 
-## benchmarks
-    bash scripts/run_all_benchmarks.sh -DUSE_OPENBLAS=ON
-    bash scripts/run_perf.sh 1024
+![GEMM throughput by matrix size](results/sandbox/gemm_O3.png)
 
-## limits
-- NEON code is only tested under QEMU emulation, no Arm timings yet
-- no perf counter / cache miss data yet
-- MC, KC, NC are fixed in the code
-- pack buffers are allocated on every call
+> **Measurement context:** a shared 1 vCPU cloud VM (Intel Xeon @ 2.60 GHz), not dedicated hardware. Times are the median of 11 timed runs after warm-up. Raw CSVs and machine details are in [`results/sandbox/`](results/sandbox/).
 
-## next (v2)
-- [ ] perf / cachegrind tables, tune block sizes
-- [ ] OpenMP multithreading, check scaling and false sharing
-- [ ] int8 path (SDOT on Arm, AVX2 / VNNI on x86) with accuracy check
-- [ ] plug into microGPT, compare tokens/s with PyTorch CPU
-- [ ] compare with KleidiAI and MKL
+### What the numbers show
 
-## later (v3)
-FFT, OpenCL through PoCL, a small hand written assembly kernel, SVE.
+- **Loop order matters before any intrinsics.** With auto-vectorisation off, `ikj` is still 2.0× faster than `naive` at 512×512. With it on, the gap grows to 7.5×.
+- **Naive degrades with size.** It falls from 1.65 GFLOP/s at 512 to 0.59 at 1024, while `ikj` holds about 12.
+- **There is a clear gap to close.** The AVX2 kernel reaches about 46% of OpenBLAS at 512×512. This CPU also supports AVX-512, which these kernels do not use.
+
+### GEMV
+
+| n (square) | Scalar GFLOP/s | AVX2 GFLOP/s |
+| ---: | ---: | ---: |
+| 256 | 2.04 | 22.4 |
+| 1,024 | 1.70 | 15.5 |
+| 4,096 | 1.53 | 4.40 |
+
+The SIMD advantage shrinks at large sizes. GEMV uses each matrix element once, so memory bandwidth is the likely limit; this has not yet been confirmed with hardware counters.
+
+## Design
+
+```mermaid
+flowchart LR
+    A[naive i-j-k] --> B[ikj reordering] --> C[blocked tiling] --> D[packed buffers + 4×4 kernel] --> E{SIMD micro-kernel}
+    E --> F[AVX2 + FMA 6×16]
+    E --> G[NEON 8×12]
+```
+
+| Kernel | Idea it isolates |
+| :--- | :--- |
+| `naive` | Textbook baseline; reads B with a stride of n |
+| `ikj` | Contiguous inner loop for spatial locality |
+| `blocked` | Reuse data while it is still in cache |
+| `packed` | Copy tiles into contiguous buffers |
+| `avx2` / `neon` | Register-sized micro-kernel using fused multiply-add |
+
+The packed and SIMD versions share the same outer loops; only the micro-kernel changes. `kernels::gemm` uses SIMD when the CPU supports it and falls back to `packed` otherwise. SIMD flags apply only to the SIMD source file.
+
+Matrices are row-major `float*`, matching PyTorch's default layout. See [design decisions](docs/design-decisions.md) for the alternatives considered.
+
+## Correctness
+
+- Every GEMM kernel is compared with a double-precision reference, using an error bound scaled by the magnitude of the terms.
+- Sizes include 1×1, primes, shapes around tile and block edges, and large matrices.
+- GEMV is checked on sizes on both sides of the vector width.
+- CI builds with GCC and Clang, with and without AddressSanitizer and UndefinedBehaviorSanitizer.
+
+## Build and test
+
+Requires CMake 3.18+ and a C++17 compiler. GoogleTest is downloaded at configure time.
+
+```bash
+git clone https://github.com/Zeno159/Inference-Kernel.git
+cd Inference-Kernel
+cmake -S . -B build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+## Benchmarks
+
+```bash
+./build/bench_gemm              # all kernels and sizes
+./build/bench_gemm ikj 512      # one kernel, one size
+bash scripts/run_all_benchmarks.sh -DUSE_OPENBLAS=ON
+bash scripts/run_perf.sh 1024   # after the script above; needs hardware counters
+```
+
+The full benchmark script needs OpenBLAS for the comparison, and pins runs to CPU core 2, so edit that line on machines with fewer than three cores.
+
+## Limitations
+
+- Single-threaded, fp32 only.
+- NEON code has been tested only under QEMU emulation; there are no Arm timings.
+- No cache-miss or hardware-counter data yet.
+- Block sizes are fixed and untuned.
+- Packing buffers are allocated on every call, which penalises small matrices.
+
+## Roadmap
+
+Planned, not yet implemented:
+
+- [ ] `perf` / cachegrind analysis and block-size tuning
+- [ ] OpenMP multithreading, with scaling and false-sharing checks
+- [ ] int8 path (SDOT on Arm, AVX2 / VNNI on x86) with accuracy checks
+- [ ] Integration with [microGPT](https://github.com/Zeno159/Microgpt) and tokens/s comparison against PyTorch CPU
+- [ ] Comparison with KleidiAI and MKL
+- [ ] Later: FFT, OpenCL through PoCL, a hand-written assembly kernel, SVE
+
+## Author
+
+**Prajit Mandowara** · [GitHub](https://github.com/Zeno159)
+
+---
+
+<div align="center">
+Change one thing. Measure it. Explain it.
+</div>
