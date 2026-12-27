@@ -1,0 +1,12 @@
+# compiler=13.3.0 flags= -O3 -DNDEBUG autovec_off=OFF
+kernel,n,gflops,checksum
+scalar,64,2.844,8.0
+dispatch,64,22.734,8.0
+scalar,256,2.040,32.0
+dispatch,256,22.388,32.0
+scalar,1024,1.700,128.0
+dispatch,1024,15.471,128.0
+scalar,4096,1.532,512.0
+dispatch,4096,4.402,512.0
+scalar,8192,1.539,1024.0
+dispatch,8192,4.303,1024.0
